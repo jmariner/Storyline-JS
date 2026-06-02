@@ -192,8 +192,27 @@ const DEBUG = false;
 		});
 	}
 
+	function getOriginalFontSize(container) {
+		const firstSpan = container.querySelector("span");
+		if (firstSpan) {
+			const inlineSize = firstSpan.style?.fontSize;
+			if (inlineSize) return inlineSize;
+		}
+
+		const firstText = container.querySelector("text");
+		if (firstText) {
+			const attrSize = firstText.getAttribute("font-size");
+			if (attrSize) return attrSize;
+		}
+
+		return "";
+	}
+
 	function renderHighlightedCode(el, highlightedHtml, language) {
 		const container = el.querySelector(".textlib-content-wrap") || el;
+		const sourceFontSize = getOriginalFontSize(container);
+		if (sourceFontSize) container.style.fontSize = sourceFontSize;
+
 		container.innerHTML = `<pre class="storyline-hljs-pre"><code class="hljs language-${language}">${highlightedHtml}</code></pre>`;
 
 		const pre = container.querySelector("pre.storyline-hljs-pre");
