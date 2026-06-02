@@ -32,6 +32,10 @@ const DEBUG = false;
 	const HIGHLIGHT_THEME_SRC = `https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/${THEME_ID}.min.css`;
 	const TARGET_SELECTOR = ".slide-object";
 	const PREFIX_REGEX = /^\s*SYNTAX\s+HIGHLIGHT\s*:\s*(\S+)(?:\s+|$)/i;
+	const INIT_FLAG_KEY = "__storylineSyntaxHighlightInitialized";
+	const OBSERVER_KEY = "__storylineSyntaxHighlightObserver";
+	const RETRY_DELAY_MS = 120;
+	const MAX_RETRIES = 10;
 
 	function debug(...args) {
 		if (!DEBUG) return;
@@ -131,6 +135,35 @@ const DEBUG = false;
 			.replace(/[\u201C\u201D\u201E\u201F\u2033\u2036]/g, '"');
 	}
 
+	function hasMarkerHintInAccAttr(el) {
+		const accAttr = normalizeFancyQuotes(
+			el.getAttribute("data-acc-text") || "",
+		);
+		return PREFIX_REGEX.test(accAttr);
+	}
+
+	function getRenderContainer(el) {
+		return el.querySelector(".textlib-content-wrap") || el;
+	}
+
+	function hidePendingElement(el) {
+		if (el.dataset.syntaxPendingHide === "true") return;
+
+		const container = getRenderContainer(el);
+		el.dataset.syntaxPendingHide = "true";
+		el.dataset.syntaxPrevVisibility = container.style.visibility || "";
+		container.style.visibility = "hidden";
+	}
+
+	function showPendingElement(el) {
+		if (el.dataset.syntaxPendingHide !== "true") return;
+
+		const container = getRenderContainer(el);
+		container.style.visibility = el.dataset.syntaxPrevVisibility || "";
+		delete el.dataset.syntaxPendingHide;
+		delete el.dataset.syntaxPrevVisibility;
+	}
+
 	function extractLinesFromParagraph(p) {
 		const lines = [];
 		let currentLine = "";
@@ -216,7 +249,7 @@ const DEBUG = false;
 	}
 
 	function renderHighlightedCode(el, highlightedHtml, language) {
-		const container = el.querySelector(".textlib-content-wrap") || el;
+		const container = getRenderContainer(el);
 		const sourceFontSize = getOriginalFontSize(container);
 		if (sourceFontSize) container.style.fontSize = sourceFontSize;
 
@@ -392,73 +425,184 @@ const DEBUG = false;
 		return result.join("\n");
 	}
 
-	debug("Trigger started", { href: location.href });
-	const hljs = await ensureHighlightJs();
-	const targets = document.querySelectorAll(TARGET_SELECTOR);
-	debug("Found target candidates", {
-		selector: TARGET_SELECTOR,
-		count: targets.length,
-	});
+	function processTargets(targets, hljs) {
+		let processedCount = 0;
 
-	let processedCount = 0;
+		for (const el of [...targets]) {
+			if (el.dataset.syntaxHighlighted === "true") {
+				debug("Skipping already-highlighted element", el);
+				continue;
+			}
 
-	for (const el of [...targets]) {
-		if (el.dataset.syntaxHighlighted === "true") {
-			debug("Skipping already-highlighted element", el);
-			continue;
-		}
+			const markerHint = hasMarkerHintInAccAttr(el);
+			if (markerHint) hidePendingElement(el);
 
-		const rawText = extractCodeTextRaw(el);
-		const match = rawText.match(PREFIX_REGEX);
+			const rawText = extractCodeTextRaw(el);
+			const match = rawText.match(PREFIX_REGEX);
 
-		if (!match) {
-			debug("Skipping element without marker", el);
-			continue;
-		}
+			if (!match) {
+				maybeRetryUnreadyElement(el, rawText, hljs, markerHint);
+				debug("Skipping element without marker", el);
+				continue;
+			}
 
-		const language = match[1].trim();
-		debug("Found marker", {
-			el,
-			language,
-			rawPreview: rawText.slice(0, 100),
-		});
-
-		const codeText = rawText.replace(PREFIX_REGEX, "").trimStart();
-		if (!codeText) {
-			debug("Skipping element with empty code text", { el, language });
-			continue;
-		}
-
-		stripMarkerFromAccElement(el);
-
-		let highlighted;
-		const indentedCodeText = reindentPreservingContent(codeText, language);
-		if (hljs.getLanguage(language))
-			highlighted = hljs.highlight(indentedCodeText, {
-				language,
-				ignoreIllegals: true,
-			}).value;
-		else {
-			debug("Language not registered; using auto-detect", {
+			const language = match[1].trim();
+			debug("Found marker", {
 				el,
 				language,
+				rawPreview: rawText.slice(0, 100),
 			});
-			highlighted = hljs.highlightAuto(indentedCodeText).value;
+
+			const codeText = rawText.replace(PREFIX_REGEX, "").trimStart();
+			if (!codeText) {
+				debug("Skipping element with empty code text", {
+					el,
+					language,
+				});
+				continue;
+			}
+
+			const container = getRenderContainer(el);
+			const previousVisibility =
+				el.dataset.syntaxPendingHide === "true"
+					? el.dataset.syntaxPrevVisibility || ""
+					: container.style.visibility;
+			const previousInnerHtml = container.innerHTML;
+			const previousFontSize = container.style.fontSize;
+			container.style.visibility = "hidden";
+
+			try {
+				let highlighted;
+				const indentedCodeText = reindentPreservingContent(
+					codeText,
+					language,
+				);
+				if (hljs.getLanguage(language)) {
+					highlighted = hljs.highlight(indentedCodeText, {
+						language,
+						ignoreIllegals: true,
+					}).value;
+				} else {
+					debug("Language not registered; using auto-detect", {
+						el,
+						language,
+					});
+					highlighted = hljs.highlightAuto(indentedCodeText).value;
+				}
+
+				renderHighlightedCode(el, highlighted, language);
+
+				if (!container.querySelector("pre.storyline-hljs-pre"))
+					throw new Error("Highlighted output missing after render");
+
+				stripMarkerFromAccElement(el);
+				container.style.visibility = previousVisibility;
+				showPendingElement(el);
+				el.dataset.syntaxHighlighted = "true";
+				processedCount += 1;
+				debug("Highlighted element", {
+					el,
+					language,
+					outputLength: highlighted.length,
+				});
+			} catch (renderErr) {
+				container.innerHTML = previousInnerHtml;
+				container.style.fontSize = previousFontSize;
+				container.style.visibility = previousVisibility;
+				showPendingElement(el);
+				debug("Highlight render failed; restored original content", {
+					el,
+					language,
+					error: String(renderErr),
+				});
+			}
 		}
 
-		renderHighlightedCode(el, highlighted, language);
-		el.dataset.syntaxHighlighted = "true";
-		processedCount += 1;
-		debug("Highlighted element", {
+		return { processedCount, candidateCount: targets.length };
+	}
+
+	function maybeRetryUnreadyElement(el, rawText, hljs, markerHint) {
+		if (!markerHint) {
+			showPendingElement(el);
+			return;
+		}
+
+		if (rawText.trim().length > 0) return;
+
+		const retryCount = Number.parseInt(
+			el.dataset.syntaxRetryCount || "0",
+			10,
+		);
+		if (retryCount >= MAX_RETRIES) {
+			showPendingElement(el);
+			return;
+		}
+
+		if (el.dataset.syntaxRetryPending === "true") return;
+
+		el.dataset.syntaxRetryPending = "true";
+		el.dataset.syntaxRetryCount = String(retryCount + 1);
+
+		setTimeout(() => {
+			el.dataset.syntaxRetryPending = "false";
+
+			if (!el.isConnected) return;
+
+			if (el.dataset.syntaxHighlighted === "true") return;
+
+			processTargets([el], hljs);
+		}, RETRY_DELAY_MS);
+
+		debug("Scheduled retry for marker check", {
 			el,
-			language,
-			outputLength: highlighted.length,
+			retry: retryCount + 1,
+			retryDelayMs: RETRY_DELAY_MS,
 		});
 	}
 
+	function processSlideObjects(scopeEl, hljs) {
+		const targets = scopeEl.querySelectorAll(TARGET_SELECTOR);
+		return processTargets(targets, hljs);
+	}
+
+	debug("Trigger started", { href: location.href });
+
+	if (window[INIT_FLAG_KEY]) {
+		debug("Already initialized; observer is active");
+		return;
+	}
+
+	const hljs = await ensureHighlightJs();
+
+	let initialProcessedCount = 0;
+	let initialCandidateCount = 0;
+	const existingObjects = document.querySelectorAll(TARGET_SELECTOR);
+	const initialResult = processTargets(existingObjects, hljs);
+	initialProcessedCount += initialResult.processedCount;
+	initialCandidateCount += initialResult.candidateCount;
+
+	const observer = new MutationObserver((mutations) => {
+		for (const mutation of mutations) {
+			for (const node of mutation.addedNodes) {
+				if (!(node instanceof Element)) continue;
+
+				if (node.matches(TARGET_SELECTOR)) processTargets([node], hljs);
+
+				if (typeof node.querySelectorAll === "function")
+					processSlideObjects(node, hljs);
+			}
+		}
+	});
+
+	observer.observe(document.body, { childList: true, subtree: true });
+	window[OBSERVER_KEY] = observer;
+	window[INIT_FLAG_KEY] = true;
+
 	debug("Trigger complete", {
-		processedCount,
-		candidateCount: targets.length,
+		initialObjectCount: existingObjects.length,
+		processedCount: initialProcessedCount,
+		candidateCount: initialCandidateCount,
+		observerActive: true,
 	});
 })().catch((err) => {
 	console.error("[Storyline Syntax Highlight]", err);
