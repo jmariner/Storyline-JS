@@ -121,7 +121,14 @@ const DEBUG = false;
 			rawPreview: rawText.slice(0, 120),
 		});
 
-		return rawText;
+		return normalizeFancyQuotes(rawText);
+	}
+
+	function normalizeFancyQuotes(text) {
+		if (!text) return text;
+		return text
+			.replace(/[\u2018\u2019\u201A\u201B\u2032\u2035]/g, "'")
+			.replace(/[\u201C\u201D\u201E\u201F\u2033\u2036]/g, '"');
 	}
 
 	function extractLinesFromParagraph(p) {
@@ -259,6 +266,8 @@ const DEBUG = false;
 	function countBracesOutsideStrings(line) {
 		let openCount = 0;
 		let closeCount = 0;
+		let openParenCount = 0;
+		let closeParenCount = 0;
 		let inSingleQuote = false;
 		let inDoubleQuote = false;
 		let inTemplate = false;
@@ -301,9 +310,11 @@ const DEBUG = false;
 
 			if (ch === "{") openCount += 1;
 			else if (ch === "}") closeCount += 1;
+			else if (ch === "(") openParenCount += 1;
+			else if (ch === ")") closeParenCount += 1;
 		}
 
-		return { openCount, closeCount };
+		return { openCount, closeCount, openParenCount, closeParenCount };
 	}
 
 	function reindentPreservingContent(codeText, language) {
@@ -322,6 +333,7 @@ const DEBUG = false;
 
 		const lines = codeText.replace(/\r\n?/g, "\n").split("\n");
 		let indentLevel = 0;
+		let parenDepth = 0;
 		const tab = "\t";
 		const result = [];
 		let accessSectionBaseIndent = null;
@@ -353,13 +365,22 @@ const DEBUG = false;
 				? baseIndentLevel + 1
 				: baseIndentLevel;
 
-			result.push(tab.repeat(lineIndentLevel) + content);
+			const startsWithClosingParen = /^\)/.test(content);
+			const continuationIndentLevel =
+				parenDepth > 0 && !startsWithClosingParen ? 1 : 0;
+			const finalIndentLevel = lineIndentLevel + continuationIndentLevel;
+
+			result.push(tab.repeat(finalIndentLevel) + content);
 
 			if (isAccessSpecifier) accessSectionBaseIndent = baseIndentLevel;
 
-			const { openCount, closeCount } =
+			const { openCount, closeCount, openParenCount, closeParenCount } =
 				countBracesOutsideStrings(content);
 			indentLevel = Math.max(0, indentLevel + openCount - closeCount);
+			parenDepth = Math.max(
+				0,
+				parenDepth + openParenCount - closeParenCount,
+			);
 
 			if (
 				accessSectionBaseIndent !== null &&
